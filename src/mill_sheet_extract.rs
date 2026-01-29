@@ -115,6 +115,156 @@ fn normalize_fullwidth(s: &str) -> String {
 }
 
 // ============================================================================
+// Stamp / Seal detection
+// ============================================================================
+
+/// スタンプ・角印・受領印・検収印・承認印を示すキーワード
+const STAMP_KEYWORDS: &[&str] = &[
+    // 印鑑・スタンプ系
+    "受領", "検収", "承認", "確認", "担当", "照査",
+    "課長", "部長", "係長", "主任",
+    // 英語系
+    "APPROVED", "CHECKED", "VERIFIED", "RECEIVED",
+    "ACCEPTED", "CONFIRMED",
+    // 印（suffix）
+    "印", "㊞",
+];
+
+/// スタンプ周辺の特徴的なパターン（行全体が短い + キーワードに一致）
+const STAMP_PROXIMITY_KEYWORDS: &[&str] = &[
+    "受領印", "検収印", "承認印", "確認印", "担当印", "照査印",
+    "受領済", "検収済", "承認済",
+    "角印", "社印", "丸印",
+];
+
+/// 全行をスキャンしてスタンプ行のインデックスを返す
+fn detect_stamp_lines(lines: &[FlatLine]) -> Vec<usize> {
+    let mut stamp_indices = Vec::new();
+
+    for (i, line) in lines.iter().enumerate() {
+        if is_stamp_like_text(&line.text) {
+            stamp_indices.push(i);
+        }
+    }
+
+    // スタンプ行の近傍（上下2行）もスタンプ領域とみなす
+    let mut expanded = Vec::new();
+    for &idx in &stamp_indices {
+        let start = idx.saturating_sub(2);
+        let end = std::cmp::min(idx + 3, lines.len());
+        for j in start..end {
+            if !expanded.contains(&j) {
+                expanded.push(j);
+            }
+        }
+    }
+
+    expanded.sort();
+    expanded
+}
+
+/// テキストがスタンプ的かどうか判定
+fn is_stamp_like_text(text: &str) -> bool {
+    let trimmed = text.trim();
+
+    // 空行は対象外
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let normalized = normalize_fullwidth(trimmed);
+    let upper = normalized.to_uppercase();
+
+    // 完全一致系（短いテキスト + スタンプキーワード）
+    for kw in STAMP_PROXIMITY_KEYWORDS {
+        if upper.contains(&kw.to_uppercase()) {
+            return true;
+        }
+    }
+
+    // 短い行（10文字以下）で STAMP_KEYWORDS に一致
+    if trimmed.chars().count() <= 10 {
+        for kw in STAMP_KEYWORDS {
+            if upper.contains(&kw.to_uppercase()) {
+                return true;
+            }
+        }
+    }
+
+    // 「○○ 印」パターン（名前 + 印）
+    if trimmed.ends_with('印') && trimmed.chars().count() <= 8 {
+        return true;
+    }
+
+    false
+}
+
+/// 行インデックスがスタンプ領域に属するか
+fn is_stamp_line(line_index: usize, stamp_indices: &[usize]) -> bool {
+    stamp_indices.contains(&line_index)
+}
+
+/// スタンプ領域の行には confidence を減点する
+/// base_confidence からスタンプ領域なら -0.30 のペナルティ
+fn stamp_penalized_confidence(
+    base_confidence: f32,
+    line_index: usize,
+    stamp_indices: &[usize],
+) -> f32 {
+    if is_stamp_line(line_index, stamp_indices) {
+        (base_confidence - 0.30).max(0.10)
+    } else {
+        base_confidence
+    }
+}
+
+/// スタンプ情報を MillSheet に抽出
+fn extract_stamp_info(lines: &[FlatLine], stamp_indices: &[usize], sheet: &mut MillSheet) {
+    for &idx in stamp_indices {
+        if idx >= lines.len() {
+            continue;
+        }
+        let line = &lines[idx];
+        let trimmed = line.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // スタンプの種類を推定
+        let stamp_type = classify_stamp_type(trimmed);
+
+        sheet.stamp_info.stamps.push(StampCandidate {
+            text: trimmed.to_string(),
+            stamp_type,
+            bbox: line.bbox,
+            confidence: 0.70,
+        });
+    }
+}
+
+/// スタンプの種類を推定
+fn classify_stamp_type(text: &str) -> StampType {
+    let upper = text.to_uppercase();
+    let normalized = normalize_fullwidth(text);
+
+    if normalized.contains("受領") || upper.contains("RECEIVED") {
+        StampType::Receipt
+    } else if normalized.contains("検収") || upper.contains("ACCEPTED") {
+        StampType::Acceptance
+    } else if normalized.contains("承認") || upper.contains("APPROVED") {
+        StampType::Approval
+    } else if normalized.contains("角印") || normalized.contains("社印") {
+        StampType::CompanySeal
+    } else if normalized.contains("担当") || normalized.contains("係長")
+        || normalized.contains("課長") || normalized.contains("部長")
+    {
+        StampType::PersonalSeal
+    } else {
+        StampType::Unknown
+    }
+}
+
+// ============================================================================
 // Keyword matching
 // ============================================================================
 
