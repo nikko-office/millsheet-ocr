@@ -13,7 +13,7 @@ pub use faxocr::ocr_schema;
 mod page_image;
 mod pipeline;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -28,6 +28,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Extract mill sheet fields from an OCR result JSON
+    MillExtract {
+        /// Input OcrDocument JSON file
+        #[arg(long = "in", short = 'i')]
+        input: PathBuf,
+
+        /// Output file path (default: stdout)
+        #[arg(long = "out", short = 'o')]
+        output: Option<PathBuf>,
+
+        /// Also print extraction summary to stderr
+        #[arg(long)]
+        summary: bool,
+    },
+
     /// Run OCR on an image or PDF file
     Run {
         /// Input file path (PNG, JPG, or PDF)
@@ -86,6 +101,15 @@ fn main() -> Result<()> {
         None => {
             gui::run_gui().map_err(|e| anyhow::anyhow!("GUI error: {}", e))?;
         }
+        // Mill sheet extraction
+        Some(Commands::MillExtract {
+            input,
+            output,
+            summary,
+        }) => {
+            run_mill_extract(&input, output.as_deref(), summary)?;
+        }
+
         // CLI mode
         Some(Commands::Run {
             input,
@@ -150,6 +174,64 @@ fn main() -> Result<()> {
                     }
                 }
             });
+        }
+    }
+
+    Ok(())
+}
+
+/// ミルシート抽出の実行
+fn run_mill_extract(
+    input: &std::path::Path,
+    output: Option<&std::path::Path>,
+    show_summary: bool,
+) -> Result<()> {
+    use faxocr::mill_sheet_extract::extract_mill_sheet;
+    use faxocr::ocr_schema::OcrDocument;
+
+    // 1. OcrDocument JSON を読み込む
+    let json_str = std::fs::read_to_string(input)
+        .with_context(|| format!("Failed to read: {}", input.display()))?;
+
+    let doc: OcrDocument = serde_json::from_str(&json_str)
+        .with_context(|| format!("Failed to parse OcrDocument: {}", input.display()))?;
+
+    // 2. 抽出実行
+    let mut sheet = extract_mill_sheet(&doc);
+    sheet.source_pdf = input
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string());
+
+    // 3. JSON 出力
+    let result_json = serde_json::to_string_pretty(&sheet)
+        .context("Failed to serialize MillSheet")?;
+
+    match output {
+        Some(path) => {
+            std::fs::write(path, &result_json)
+                .with_context(|| format!("Failed to write: {}", path.display()))?;
+            eprintln!("OK: Wrote {}", path.display());
+        }
+        None => {
+            println!("{}", result_json);
+        }
+    }
+
+    // 4. サマリ表示
+    if show_summary {
+        let s = sheet.summary();
+        eprintln!("--- Extraction Summary ---");
+        eprintln!("  Found:   {}/{} fields", s.found_count, s.found_count + s.missing_count);
+        eprintln!("  Missing: {} ({})", s.missing_count, s.missing_fields.join(", "));
+        eprintln!("  Chemistry elements: {}", s.chemistry_elements);
+        eprintln!("  Mechanical props:   {}", s.mechanical_properties);
+        eprintln!("  Review flags:       {}", s.review_count);
+
+        if let Some(best) = sheet.heat_no.best() {
+            eprintln!("  Heat No: \"{}\" (conf={:.0}%)", best.value, best.confidence * 100.0);
+        }
+        if let Some(best) = sheet.material_grade.best() {
+            eprintln!("  Grade:   \"{}\" (conf={:.0}%)", best.value, best.confidence * 100.0);
         }
     }
 
