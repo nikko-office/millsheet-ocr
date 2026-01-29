@@ -1017,6 +1017,7 @@ fn estimate_section_bbox(
 mod tests {
     use super::*;
     use crate::ocr_schema::*;
+    use std::collections::HashMap;
 
     /// テスト用に最小限の OcrDocument を作成
     fn make_test_doc(line_texts: &[&str]) -> OcrDocument {
@@ -1215,5 +1216,123 @@ mod tests {
         let sheet = extract_mill_sheet(&doc);
         // 全角でもマッチすること
         assert!(!sheet.heat_no.is_empty());
+    }
+
+    // --- Stamp detection tests ---
+
+    #[test]
+    fn test_stamp_detection_basic() {
+        assert!(is_stamp_like_text("承認印"));
+        assert!(is_stamp_like_text("受領済"));
+        assert!(is_stamp_like_text("検収印"));
+        assert!(is_stamp_like_text("担当"));   // 短いテキスト + キーワード
+        assert!(is_stamp_like_text("課長"));
+        assert!(is_stamp_like_text("APPROVED"));
+        assert!(!is_stamp_like_text("Heat No. A12345")); // 通常テキスト
+        assert!(!is_stamp_like_text("CHEMICAL COMPOSITION")); // 長い通常テキスト
+    }
+
+    #[test]
+    fn test_stamp_line_detection() {
+        let lines = vec![
+            FlatLine { text: "Heat No. A12345".to_string(), bbox: None, page_index: 0 },
+            FlatLine { text: "Grade: S45C".to_string(), bbox: None, page_index: 0 },
+            FlatLine { text: "承認印".to_string(), bbox: None, page_index: 0 },
+            FlatLine { text: "田中太郎".to_string(), bbox: None, page_index: 0 },
+            FlatLine { text: "2024-03-15".to_string(), bbox: None, page_index: 0 },
+        ];
+        let indices = detect_stamp_lines(&lines);
+        // "承認印" (idx 2) is stamp, neighbors 0-4 included
+        assert!(indices.contains(&2));
+        assert!(indices.contains(&3)); // neighbor
+    }
+
+    #[test]
+    fn test_stamp_penalizes_manufacturer() {
+        // 全行がスタンプ近傍（"受領印" idx=1, 近傍=0-3）→ 全て distributor へ
+        let doc = make_test_doc(&[
+            "Manufacturer: Daido Steel",
+            "受領印",
+            "Manufacturer: ABC Trading Co.",
+        ]);
+        let sheet = extract_mill_sheet(&doc);
+
+        // 全行がスタンプ領域内なので manufacturer は空
+        assert!(sheet.manufacturer.is_empty());
+        // 代わりに distributor に隔離される
+        assert!(!sheet.distributor.is_empty());
+        assert!(sheet.distributor.len() >= 2); // 複数キーワードが同一行にマッチしうる
+    }
+
+    #[test]
+    fn test_stamp_manufacturer_isolation() {
+        // メーカー名がスタンプ領域外にある場合
+        let doc = make_test_doc(&[
+            "Manufacturer: Daido Steel",
+            "Heat No. A12345",
+            "Grade: S45C",
+            "CHEMICAL COMPOSITION (%)",
+            "       C      Si     Mn     P      S",
+            "Ladle  0.44   0.24   0.75   0.018  0.012",
+            "MECHANICAL PROPERTIES",
+            "Tensile Strength: 620 MPa",
+            "",
+            "",
+            "承認印",
+            "Manufacturer: ABC商事",
+        ]);
+        let sheet = extract_mill_sheet(&doc);
+
+        // 本文の "Daido Steel" は manufacturer に入る（スタンプから遠い）
+        assert!(!sheet.manufacturer.is_empty());
+        let best_mfr = sheet.manufacturer.best().unwrap();
+        assert_eq!(best_mfr.value, "Daido Steel");
+        assert!(best_mfr.confidence >= 0.70);
+
+        // スタンプ近傍の "ABC商事" は distributor に隔離される
+        assert!(!sheet.distributor.is_empty());
+    }
+
+    #[test]
+    fn test_stamp_penalizes_date() {
+        let doc = make_test_doc(&[
+            "Test Date: 2024-03-15",
+            "",
+            "",
+            "",
+            "",
+            "承認印",
+            "Date: 2024-03-20",
+        ]);
+        let sheet = extract_mill_sheet(&doc);
+        assert!(!sheet.inspection_date.is_empty());
+
+        // 本文近傍の日付が最高 confidence
+        let best = sheet.inspection_date.best().unwrap();
+        assert_eq!(best.value, "2024-03-15");
+        assert!(best.confidence >= 0.60);
+    }
+
+    #[test]
+    fn test_classify_stamp_type() {
+        assert_eq!(classify_stamp_type("受領印"), StampType::Receipt);
+        assert_eq!(classify_stamp_type("検収"), StampType::Acceptance);
+        assert_eq!(classify_stamp_type("APPROVED"), StampType::Approval);
+        assert_eq!(classify_stamp_type("角印"), StampType::CompanySeal);
+        assert_eq!(classify_stamp_type("担当"), StampType::PersonalSeal);
+        assert_eq!(classify_stamp_type("㊞"), StampType::Unknown);
+    }
+
+    #[test]
+    fn test_stamp_info_populated() {
+        let doc = make_test_doc(&[
+            "Heat No. A12345",
+            "受領印",
+            "検収印",
+        ]);
+        let sheet = extract_mill_sheet(&doc);
+        assert!(!sheet.stamp_info.is_empty());
+        assert!(sheet.stamp_info.stamps.iter().any(|s| s.stamp_type == StampType::Receipt));
+        assert!(sheet.stamp_info.stamps.iter().any(|s| s.stamp_type == StampType::Acceptance));
     }
 }
